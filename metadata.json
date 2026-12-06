@@ -1,0 +1,6 @@
+{
+  "name": "Split180",
+  "description": "Lossless on-device video splitter that trims long videos into clips under 180 seconds for Instagram and saves directly to your device.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
