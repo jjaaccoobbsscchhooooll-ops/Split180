@@ -22,6 +22,8 @@ import {
   supportsFileShare,
 } from './lib/deviceSave';
 import {
+  cacheSourceFileLocally,
+  clearCachedSourceFile,
   inspectVideoFile,
   recomputeSegments,
   splitVideoClips,
@@ -35,6 +37,8 @@ const CLIP_LIMIT_PRESETS = [
   { seconds: 90, label: '90s' },
   { seconds: 60, label: '60s' },
 ] as const;
+
+const PRESET_SECONDS = CLIP_LIMIT_PRESETS.map((p) => p.seconds);
 
 type ProcessingPhase = 'idle' | 'inspecting' | 'splitting' | 'done';
 
@@ -86,7 +90,7 @@ export default function App() {
     setActiveClipProgress(0);
   };
 
-  const handleSelectFile = async (file: File) => {
+  const handleSelectFile = async (rawFile: File) => {
     abortControllerRef.current?.abort();
     cleanupResults();
     if (sourceUrl) {
@@ -94,15 +98,18 @@ export default function App() {
     }
 
     setErrorMessage(null);
-    setSourceFile(file);
-    const nextUrl = URL.createObjectURL(file);
-    setSourceUrl(nextUrl);
+    setSourceFile(rawFile);
     setPhase('inspecting');
 
     try {
-      const info = await inspectVideoFile(file, maxSeconds);
+      const localFile = await cacheSourceFileLocally(rawFile);
+      setSourceFile(localFile);
+      const nextUrl = URL.createObjectURL(localFile);
+      setSourceUrl(nextUrl);
+
+      const info = await inspectVideoFile(localFile, PRESET_SECONDS);
       setInspection(info);
-      setSegments(info.segments);
+      setSegments(info.segmentsByPreset[maxSeconds] ?? []);
       setPhase('idle');
     } catch (error) {
       const message =
@@ -127,12 +134,22 @@ export default function App() {
     if (!sourceFile || !inspection || phase === 'splitting') return;
 
     cleanupResults();
+    setErrorMessage(null);
+
+    const cached = inspection.segmentsByPreset[seconds];
+    if (cached) {
+      setSegments(cached);
+      setPhase('idle');
+      return;
+    }
+
     setPhase('inspecting');
     try {
       const nextSegments = await recomputeSegments(sourceFile, inspection.duration, seconds);
       setSegments(nextSegments);
-    } catch {
-      setErrorMessage('Could not recalculate split timestamps.');
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : 'Try re-selecting the video.';
+      setErrorMessage(`Could not recalculate split timestamps: ${detail}`);
     } finally {
       setPhase('idle');
     }
@@ -176,10 +193,10 @@ export default function App() {
 
           if (autoSave) {
             try {
-              await saveClipToDevice(clip.blob, clip.filename, directoryHandle);
+              await saveClipToDevice(clip.blob, clip.filename, directoryHandle, clip.url);
               setSavedIndices((prev) => new Set(prev).add(clip.index));
               if (!directoryHandle) {
-                await new Promise((resolve) => window.setTimeout(resolve, 350));
+                await new Promise((resolve) => window.setTimeout(resolve, 450));
               }
             } catch {
               // Keep clip available in list for manual save/share
@@ -214,7 +231,7 @@ export default function App() {
 
   const handleSaveSingle = async (clip: SplitClipResult) => {
     try {
-      await saveClipToDevice(clip.blob, clip.filename, directoryHandle);
+      await saveClipToDevice(clip.blob, clip.filename, directoryHandle, clip.url);
       setSavedIndices((prev) => new Set(prev).add(clip.index));
     } catch {
       setErrorMessage(`Could not save ${clip.filename}. Try using Share instead.`);
@@ -224,10 +241,10 @@ export default function App() {
   const handleSaveAll = async () => {
     for (const clip of clips) {
       try {
-        await saveClipToDevice(clip.blob, clip.filename, directoryHandle);
+        await saveClipToDevice(clip.blob, clip.filename, directoryHandle, clip.url);
         setSavedIndices((prev) => new Set(prev).add(clip.index));
         if (!directoryHandle) {
-          await new Promise((resolve) => window.setTimeout(resolve, 350));
+          await new Promise((resolve) => window.setTimeout(resolve, 450));
         }
       } catch {
         setErrorMessage('One or more clips could not be saved automatically.');
@@ -253,6 +270,7 @@ export default function App() {
     abortControllerRef.current?.abort();
     cleanupResults();
     if (sourceUrl) URL.revokeObjectURL(sourceUrl);
+    void clearCachedSourceFile();
     setSourceFile(null);
     setSourceUrl(null);
     setInspection(null);
@@ -461,7 +479,7 @@ export default function App() {
                           )}
                         </p>
                       ) : (
-                        <p className="mt-1 text-xs text-slate-500">Inspecting video tracks...</p>
+                        <p className="mt-1 text-xs text-slate-500">Preparing local video copy...</p>
                       )}
                     </div>
 

@@ -28,6 +28,7 @@ export async function saveClipToDevice(
   blob: Blob,
   filename: string,
   directoryHandle?: FileSystemDirectoryHandle | null,
+  existingObjectUrl?: string,
 ): Promise<'folder' | 'download'> {
   if (directoryHandle) {
     const fileHandle = await directoryHandle.getFileHandle(filename, { create: true });
@@ -37,7 +38,7 @@ export async function saveClipToDevice(
     return 'folder';
   }
 
-  const url = URL.createObjectURL(blob);
+  const url = existingObjectUrl ?? URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
   link.download = filename;
@@ -46,7 +47,12 @@ export async function saveClipToDevice(
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+
+  // Android Chrome DownloadManager reads blob: URLs asynchronously; revoking too early
+  // causes a "Network error" download failure on mobile devices.
+  if (!existingObjectUrl) {
+    window.setTimeout(() => URL.revokeObjectURL(url), 180_000);
+  }
   return 'download';
 }
 

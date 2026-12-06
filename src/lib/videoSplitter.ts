@@ -26,7 +26,7 @@ export interface VideoInspection {
   codec: string | null;
   hasAudio: boolean;
   audioCodec: string | null;
-  segments: PlannedSegment[];
+  segmentsByPreset: Record<number, PlannedSegment[]>;
 }
 
 export interface SplitClipResult {
@@ -42,17 +42,72 @@ export interface SplitClipResult {
   processingMs: number;
 }
 
+const OPFS_CACHE_FILENAME = 'split180-active-source.bin';
+
 function stripExtension(name: string): string {
   const dot = name.lastIndexOf('.');
   return dot > 0 ? name.slice(0, dot) : name;
 }
 
+/**
+ * Copies an Android/browser File into the Origin Private File System (OPFS) in 4MB slices
+ * so transient Android content:// picker permissions never expire between splits.
+ * Falls back cleanly to the original File if OPFS is unavailable.
+ */
+export async function cacheSourceFileLocally(file: File): Promise<File> {
+  if (typeof navigator === 'undefined' || !navigator.storage?.getDirectory) {
+    return file;
+  }
+
+  try {
+    const root = await navigator.storage.getDirectory();
+    const handle = await root.getFileHandle(OPFS_CACHE_FILENAME, { create: true });
+    if (typeof handle.createWritable !== 'function') {
+      return file;
+    }
+
+    const writable = await handle.createWritable();
+    const chunkSize = 4 * 1024 * 1024;
+    try {
+      for (let offset = 0; offset < file.size; offset += chunkSize) {
+        const end = Math.min(file.size, offset + chunkSize);
+        const chunk = await file.slice(offset, end).arrayBuffer();
+        await writable.write(chunk);
+      }
+      await writable.close();
+    } catch (err) {
+      await writable.abort().catch(() => {});
+      throw err;
+    }
+
+    const cached = await handle.getFile();
+    return new File([cached], file.name, {
+      type: file.type || 'video/mp4',
+      lastModified: file.lastModified,
+    });
+  } catch {
+    return file;
+  }
+}
+
+export async function clearCachedSourceFile(): Promise<void> {
+  if (typeof navigator === 'undefined' || !navigator.storage?.getDirectory) {
+    return;
+  }
+  try {
+    const root = await navigator.storage.getDirectory();
+    await root.removeEntry(OPFS_CACHE_FILENAME);
+  } catch {
+    // Ignore if entry doesn't exist
+  }
+}
+
 export async function inspectVideoFile(
   file: File,
-  maxClipSeconds: number,
+  presetSeconds: readonly number[],
 ): Promise<VideoInspection> {
   const input = new Input({
-    source: new BlobSource(file),
+    source: new BlobSource(file, { useStreamReader: false }),
     formats: ALL_FORMATS,
   });
 
@@ -77,7 +132,10 @@ export async function inspectVideoFile(
     const width = swapped ? codedHeight : codedWidth;
     const height = swapped ? codedWidth : codedHeight;
 
-    const segments = await computeSegments(videoTrack, duration, maxClipSeconds);
+    const segmentsByPreset: Record<number, PlannedSegment[]> = {};
+    for (const seconds of presetSeconds) {
+      segmentsByPreset[seconds] = await computeSegments(videoTrack, duration, seconds);
+    }
 
     return {
       fileName: file.name,
@@ -88,7 +146,7 @@ export async function inspectVideoFile(
       codec,
       hasAudio: Boolean(audioTrack),
       audioCodec,
-      segments,
+      segmentsByPreset,
     };
   } finally {
     input.dispose();
@@ -101,7 +159,7 @@ export async function recomputeSegments(
   maxClipSeconds: number,
 ): Promise<PlannedSegment[]> {
   const input = new Input({
-    source: new BlobSource(file),
+    source: new BlobSource(file, { useStreamReader: false }),
     formats: ALL_FORMATS,
   });
 
@@ -111,6 +169,8 @@ export async function recomputeSegments(
       return fallbackSegments(duration, maxClipSeconds);
     }
     return await computeSegments(videoTrack, duration, maxClipSeconds);
+  } catch {
+    return fallbackSegments(duration, maxClipSeconds);
   } finally {
     input.dispose();
   }
@@ -230,7 +290,7 @@ export async function splitVideoClips(
     const startedAt = performance.now();
 
     const input = new Input({
-      source: new BlobSource(file),
+      source: new BlobSource(file, { useStreamReader: false }),
       formats: ALL_FORMATS,
     });
 
